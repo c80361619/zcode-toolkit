@@ -344,10 +344,7 @@
   }
 
   // ---------- 格式化 ----------
-  const fmtLat = (ms) => {
-    const s = Math.max(0, (ms || 0) / 1000);
-    return (s < 10 ? String(+s.toFixed(1)) : String(Math.round(s))) + "s";
-  };
+  // fmtLat 已随「首 token」段移除（该指标不再展示）
   const fmtTps = (v) => (v >= 10 ? String(Math.round(v)) : String(+Number(v || 0).toFixed(1)));
   const fmtTok = (v) => {
     if (v < 1e3) return String(v);
@@ -611,6 +608,10 @@
     return true;
   }
 
+  // 挂载失败宽限计数：流式中 React 重渲染 composer 会让 findComposerCard 瞬时失败，
+  // 立即 remove 会造成状态栏整条消失再现（剧烈闪烁）；连续 3 次失败（约 1.5s 巡检窗口）才摘挂。
+  let attachFails = 0;
+
   function renderBar() {
     try {
       const mode = getPos();
@@ -684,7 +685,7 @@
         Object.assign(pill.style, {
           display: "inline-flex", alignItems: "center", gap: "6px",
           minWidth: "0",
-          fontSize: "11px", height: "20px", userSelect: "none",
+          fontSize: "13px", height: "22px", userSelect: "none",
           fontVariantNumeric: "tabular-nums",
           whiteSpace: "nowrap", overflow: "hidden",
           borderRadius: "999px",
@@ -695,12 +696,15 @@
         host.appendChild(pill);
       }
       // 挂载点失效(找不到工具栏行/会话滚动容器,新建任务空态、设置页等)→ 移除,杜绝旧内容残留
+      // 宽限策略:瞬时失败保留原位置,连续 ≥3 次失败才移除,防止流式期间状态栏反复消失再现
       if (!attach(host, mode)) {
         if (diag) diag.hiddenReason = "挂载点未找到(" + mode + ")";
+        if (++attachFails < 3) return;
         closePosMenu();
         host.remove();
         return;
       }
+      attachFails = 0;
       const pill = host.firstChild;
       if (!hasData) {
         // 空态:只显示空闲绿点;右键切位置等交互照常
@@ -719,7 +723,7 @@
       }
       const s = statsOf(latest);
       // 内容签名:未变化时完全跳过 DOM 写入与排版回流，达到零开销
-      const key = [s.stamp, s.ttft, s.tps, s.out, s.reasoning, s.streaming,
+      const key = [s.stamp, s.tps, s.out, s.reasoning, s.streaming,
                    agg.rounds, agg.input, agg.cache, agg.cacheWrite, agg.reasoning, agg.output].join("|");
       let segs = pill._zsegs;
       if (pill._zkey !== key) {
@@ -727,7 +731,9 @@
         pill.style.background = "rgba(127,127,127,0.08)";
         pill.style.padding = "0 10px";
         pill.style.color = "var(--color-foreground-subtle, var(--ztps-dim, #5b6470))";
-        pill.innerHTML = "";
+        // 先在离屏 fragment 中构建完整内容，再一次性原子替换 ——
+        // 杜绝 innerHTML="" 造成的空帧与宽度塌缩闪烁（流式期间 key 每帧必变）
+        const frag = document.createDocumentFragment();
         const ACCENT = "var(--color-warning, var(--ztps-accent, #b45309))";
         const VALUE = "var(--color-foreground, var(--ztps-fg, #1b1f24))";
         const span = (txt, cls) => {
@@ -741,11 +747,10 @@
         const dot = span("●");
         dot.style.color = "#4ade80";
         if (s.streaming) dot.style.textShadow = "0 0 6px rgba(74,222,128,.8)";
-        pill.appendChild(dot);
-        // 段布局:本轮即时指标(g0:首 token/tok/s/思考)+ 会话累计(g1:轮/总用/输入/命中+命中率/累思/累出)。
+        frag.appendChild(dot);
+        // 段布局:本轮即时指标(g0:tok/s/思考)+ 会话累计(g1:轮/总用/输入/命中+命中率/累思/累出)。
         // 组间用竖线分隔,组内用 · ;不显示时间(用户不需要)
         segs = [];
-        if (s.ttft != null && s.ttft >= 0) segs.push({ p: 1, g: 0, nodes: [span("首 token "), span(fmtLat(s.ttft), "VALUE")] });
         if (s.tps != null) segs.push({ p: 2, g: 0, nodes: [span(fmtTps(s.tps) + " tok/s", "ACCENT")] });
         if (s.reasoning > 0) segs.push({ p: 2.5, g: 0, nodes: [span("思考 "), span(fmtTok(s.reasoning), "ACCENT")] });
         if (agg.rounds > 0) segs.push({ p: 4, g: 1, nodes: [span("第 " + agg.rounds + " 轮")] });
@@ -772,14 +777,15 @@
             g.nodes.unshift(sep);   // 分隔符跟段一起,降级时同生共死
           }
         });
-        segs.forEach((g) => g.nodes.forEach((n) => pill.appendChild(n)));
+        segs.forEach((g) => g.nodes.forEach((n) => frag.appendChild(n)));
+        pill.replaceChildren(frag);   // 单次原子替换，整段内容仅一次回流，无空帧
         pill._zsegs = segs;
 
         // 仅在文本内容有变动时，才在 rAF 中执行溢出降级检查，杜绝无意义的 scrollWidth 强制回流
         try {
           requestAnimationFrame(() => {
             try {
-              for (const drop of [3, 1, 2]) {
+              for (const drop of [3, 1, 2]) {   // p:1 段已随「首 token」移除，查找落空时自动跳过
                 if (pill.scrollWidth <= pill.clientWidth + 1) break;
                 const g = segs.find((x) => x.p === drop);
                 if (!g) continue;
