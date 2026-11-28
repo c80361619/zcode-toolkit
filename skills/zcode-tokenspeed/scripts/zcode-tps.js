@@ -1,12 +1,12 @@
 /**
  * ZCode 状态栏：TPS 统计胶囊 —— 事件流实现（唯一方案）
  * ==================================================
- * 输入框工具栏常驻胶囊：● 时间 · 首 token · tok/s · out（当前会话最近一轮）
+ * 输入框常驻胶囊：● tok/s · 思考 · 第 N 轮 · 总用 · 输入/命中 · 累思 · 累出（本轮 + 会话累计）
  *
  * 数据源（ZCode 主进程经 window.postMessage 转交的 ServicePort 事件流）：
  *   - version:1 事件流：usage.delta（真实 outputTokens/inputTokens）、stream.chunk
  *   - conversation 行事件：turnHeader / userInput / reasoning / assistantText / row.delta
- * 由此得到精确的 tok/s（4s 滑动窗口）、首 token 延迟、out（本轮累计输出）。
+ * 由此得到精确的 tok/s（4s 滑动窗口）、out（本轮累计输出）与各项会话累计。
  *
  * ⚠️ 关键约束：**绝不调用 port.start()**
  *   MessagePort 队列一旦启用，消息只派发给"启用瞬间已注册的监听器"。本脚本是普通
@@ -21,13 +21,19 @@
  *   start，会让"不 start"也失败，从而得出错误结论。
  *
  * 已知特性：tok/s 在开始生成后约 1~4 秒才出现（需要滑动窗口内 ≥2 个采样点，且首块到达
- *   前的思考阶段无文本增量可算），期间只显示 ● 与时间，属预期。
+ *   前的思考阶段无文本增量可算），期间只显示 ● 绿点，属预期。
  *
  * 基于社区分享版本实现，仅删除 port.start() 一行并补充诊断，计算逻辑与原版一致。
  *
  * 安全：只读事件流、只写自己的 host 元素；异常静默；找不到工具栏行时自清理。
- * 位置切换：胶囊右键菜单可在「输入框工具栏(默认) / 会话顶部(sticky)」间切换，
+ * 位置切换：胶囊右键菜单可在「输入框下方(默认) / 输入框工具栏 / 会话顶部(sticky)」间切换，
  *   localStorage 记忆（键 ztps-pos）；数据层零改动，仅挂载点不同。
+ * 显示项配置：同一右键菜单按「本轮 / 会话累计」分组逐项开关（首 token / tok/s /
+ *   耗时 / 输入 / 本轮输出 / 轮数 / 总用 / 输入命中 / 累思 / 累出），localStorage 记忆（键 ztps-show）；
+ * 宽度策略：胶囊恒为单行，溢出按持久档位逐级降级（输入/命中文字→首 token→tok/s→总用，
+ *   输入/命中段只留「命中率 xx%」，只降不升，模式/会话切换时重置）——rAF 事后删段会与每帧
+ *   全量重建形成删-建循环（左右跳动闪烁），故档位在重建时直接生效；分隔符按存活段动态重插。
+ *   全量明细看 hover 浮层。
  * 回滚：脚本/补丁异常时用 scripts/restore_clean.py --latest 秒级还原，无需重装。
  */
 (() => {
@@ -50,6 +56,28 @@
     } catch (err) { return "composer-below"; }
   };
   const setPos = (id) => { try { localStorage.setItem(POS_KEY, id); } catch (err) { /* 静默 */ } };
+
+  // ---------- 显示项开关(同一右键菜单,localStorage 记忆) ----------
+  // 与 renderBar 的 segs 构建一一对应;group 决定菜单分组,def 为缺省开关(改动新段默认关,不扰现有视图)
+  const SHOW_KEY = "ztps-show";
+  const SHOW_ITEMS = [
+    { id: "ttft",          label: "首 token",  group: "本轮",     def: false },
+    { id: "tps",           label: "tok/s",     group: "本轮",     def: true },
+    { id: "dur",           label: "耗时",      group: "本轮",     def: false },
+    { id: "in",            label: "输入",      group: "本轮",     def: false },
+    { id: "out",           label: "本轮输出",  group: "本轮",     def: false },
+    { id: "rounds",        label: "第 N 轮",   group: "会话累计", def: true },
+    { id: "total",         label: "总用",      group: "会话累计", def: true },
+    { id: "input",         label: "输入/命中", group: "会话累计", def: true },
+    { id: "aggReasoning",  label: "累思",      group: "会话累计", def: true },
+    { id: "aggOutput",     label: "累出",      group: "会话累计", def: true },
+  ];
+  const SHOW_MAP = Object.fromEntries(SHOW_ITEMS.map((it) => [it.id, it]));
+  const getShow = () => {
+    try { return JSON.parse(localStorage.getItem(SHOW_KEY) || "{}") || {}; }
+    catch (err) { return {}; }
+  };
+  const setShowFlags = (o) => { try { localStorage.setItem(SHOW_KEY, JSON.stringify(o)); } catch (err) { /* 静默 */ } };
 
   // ---------- 侧边栏/辅助对话与主会话边界判定 ----------
   // 核心诉求：无论何时只挂载在主界面对话框，绝不在侧边栏（辅助对话）来回跳动。
@@ -111,6 +139,7 @@
   }
   function openPosMenu(x, y) {
     closePosMenu();
+    renderBar();   // 刷新各段数据可用性，保证「暂无数据」标注新鲜
     const m = document.createElement("div");
     m.setAttribute("data-ztps-menu", "1");
     Object.assign(m.style, {
@@ -120,7 +149,7 @@
       border: "1px solid rgba(127,127,127,0.3)", borderRadius: "10px",
       padding: "4px", display: "flex", flexDirection: "column", gap: "2px",
       fontSize: "12px", lineHeight: "1.4", boxShadow: "0 8px 24px rgba(0,0,0,0.35)",
-      userSelect: "none",
+      userSelect: "none", maxHeight: "70vh", overflowY: "auto",
     });
     const cur = getPos();
     for (const p of POSITIONS) {
@@ -135,6 +164,70 @@
         if (p.id !== cur) { setPos(p.id); renderBar(); }
       });
       m.appendChild(it);
+    }
+    // 分隔线 + 显示项开关区：点击即切换并立即生效，菜单保持打开便于连续配置
+    const sepLine = document.createElement("div");
+    Object.assign(sepLine.style, { height: "1px", background: "rgba(127,127,127,0.25)", margin: "4px 8px" });
+    m.appendChild(sepLine);
+    const cap = document.createElement("div");
+    Object.assign(cap.style, { padding: "3px 12px", fontSize: "11px", opacity: "0.6", whiteSpace: "nowrap" });
+    cap.textContent = "显示项（点击切换）";
+    m.appendChild(cap);
+    const flags = getShow();
+    let lastGroup = null;
+    for (const si of SHOW_ITEMS) {
+      // 分组标题 = 整体开关：● 全开 / ◐ 部分开(显示 x/y) / ○ 全关；点击整组切换
+      if (si.group !== lastGroup) {
+        lastGroup = si.group;
+        const gItems = SHOW_ITEMS.filter((x) => x.group === si.group);
+        const grow = document.createElement("div");
+        Object.assign(grow.style, { padding: "4px 12px", fontSize: "12px", fontWeight: "600",
+                                    borderRadius: "6px", cursor: "pointer", whiteSpace: "nowrap",
+                                    opacity: "0.9", marginTop: "3px" });
+        const gOnCnt = () => gItems.filter((x) => (flags[x.id] != null ? flags[x.id] : x.def)).length;
+        const gPaint = () => {
+          const n = gOnCnt();
+          const mark = n === gItems.length ? "● " : n === 0 ? "○ " : "◐ ";
+          grow.textContent = mark + si.group + (n < gItems.length ? "（" + n + "/" + gItems.length + "）" : "");
+          grow.title = "点击整体" + (n === gItems.length ? "关闭" : "开启") + "本组显示项";
+        };
+        gPaint();
+        grow.addEventListener("pointerenter", () => { grow.style.background = "rgba(127,127,127,0.18)"; });
+        grow.addEventListener("pointerleave", () => { grow.style.background = "transparent"; });
+        grow.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const allOn = gOnCnt() === gItems.length;
+          for (const x of gItems) flags[x.id] = !allOn;   // 全开→全关；全关/部分开→全开
+          setShowFlags(flags);
+          renderBar();
+          // 以原菜单位置重建（不能用鼠标坐标，否则菜单锚点漂移）
+          const r = posMenu ? posMenu.getBoundingClientRect() : null;
+          closePosMenu();
+          openPosMenu(r ? r.left : e.clientX, r ? r.top : e.clientY);
+        });
+        m.appendChild(grow);
+      }
+      const row = document.createElement("div");
+      Object.assign(row.style, { padding: "4px 12px 4px 26px", borderRadius: "6px",
+                                 cursor: "pointer", whiteSpace: "nowrap" });
+      const isOn = () => (flags[si.id] != null ? flags[si.id] : si.def);   // 缺省按段定义
+      const paint = () => {
+        const noData = segAvail[si.id] !== true;   // 该段当前无数据可显
+        row.textContent = (isOn() ? "● " : "○ ") + si.label;
+        row.style.opacity = noData ? "0.45" : "1";   // 无数据灰显,不堆文字
+        row.title = noData ? "胶囊上暂无该段数据（产生对应数据后自动显示）" : "";
+      };
+      paint();
+      row.addEventListener("pointerenter", () => { row.style.background = "rgba(127,127,127,0.18)"; });
+      row.addEventListener("pointerleave", () => { row.style.background = "transparent"; });
+      row.addEventListener("click", (e) => {
+        e.stopPropagation();
+        flags[si.id] = !isOn();   // 开→关 / 关→开（undefined 视为段默认）
+        setShowFlags(flags);
+        paint();
+        renderBar();
+      });
+      m.appendChild(row);
     }
     document.body.appendChild(m);
     // 视口内收敛,防止贴边溢出
@@ -154,6 +247,92 @@
     }
   }, true);
 
+  // ---------- hover 明细浮层:悬停胶囊展示全部指标(本轮/会话累计两区块,不受胶囊宽度与开关限制) ----------
+  // 无数据项显示 – ;工具栏等窄挂载点被裁掉的段也能在这里看到完整值
+  let tipEl = null, tipTimer = 0;
+  function hideTip() {
+    clearTimeout(tipTimer);
+    if (tipEl) { tipEl.remove(); tipEl = null; }
+  }
+  function tipCap(text, first) {
+    const c = document.createElement("div");
+    Object.assign(c.style, { fontSize: "10px", opacity: "0.5", margin: first ? "0 0 2px" : "7px 0 2px" });
+    c.textContent = text;
+    return c;
+  }
+  function tipRow(label, value) {
+    const r = document.createElement("div");
+    Object.assign(r.style, { display: "flex", justifyContent: "space-between", gap: "12px" });
+    const l = document.createElement("span");
+    l.style.opacity = "0.6";
+    l.textContent = label;
+    const v = document.createElement("span");
+    v.style.fontVariantNumeric = "tabular-nums";
+    v.textContent = value == null ? "–" : value;
+    r.appendChild(l);
+    r.appendChild(v);
+    return r;
+  }
+  function showTip(pill) {
+    if (!lastTip || tipEl) return;
+    const { s, agg } = lastTip;
+    tipEl = document.createElement("div");
+    tipEl.setAttribute("data-ztps-tip", "1");
+    Object.assign(tipEl.style, {
+      position: "fixed", zIndex: "2147482900",
+      background: "var(--color-background, var(--ztps-bg, #ffffff))",
+      color: "var(--color-foreground, var(--ztps-fg, #1b1f24))",
+      border: "1px solid rgba(127,127,127,0.3)", borderRadius: "10px",
+      padding: "6px 10px", fontSize: "12px", lineHeight: "1.5",
+      boxShadow: "0 8px 24px rgba(0,0,0,0.35)", pointerEvents: "none",
+      whiteSpace: "nowrap", minWidth: "170px",
+    });
+    // 左右两列:本轮 | 会话累计,紧凑且矮,不遮太多对话内容
+    const mkCol = (title, rows) => {
+      const col = document.createElement("div");
+      Object.assign(col.style, { display: "flex", flexDirection: "column" });
+      col.appendChild(tipCap(title, true));
+      rows.forEach((r) => col.appendChild(r));
+      return col;
+    };
+    const cols = document.createElement("div");
+    Object.assign(cols.style, { display: "flex", gap: "22px" });
+    cols.appendChild(mkCol("本轮", [
+      tipRow("首 token", s.ttft != null && s.ttft >= 0 ? fmtLat(s.ttft) : null),
+      tipRow("tok/s", s.tps != null ? fmtTps(s.tps) : null),
+      tipRow("思考", s.reasoning > 0 ? fmtTok(s.reasoning) : null),
+      tipRow("耗时", s.dur != null ? fmtLat(s.dur) : null),
+      tipRow("输入", s.in > 0 ? fmtTok(s.in) : null),
+      tipRow("输出", s.out > 0 ? fmtTok(s.out) : null),
+    ]));
+    const rightRows = [
+      tipRow("轮数", agg.rounds > 0 ? String(agg.rounds) : null),
+      tipRow("总用", agg.input + agg.output > 0 ? fmtTok(agg.input + agg.output) : null),
+      tipRow("输入", agg.input > 0 ? fmtTok(agg.input) : null),
+    ];
+    if (agg.cache > 0) {
+      rightRows.push(tipRow("缓存命中", fmtTok(agg.cache)));
+      const pct = agg.input > 0 ? (agg.cache / agg.input) * 100 : 0;
+      if (pct > 0) rightRows.push(tipRow("平均命中率", fmtPct(pct) + "%"));
+    }
+    rightRows.push(
+      tipRow("累思", agg.reasoning > 0 ? fmtTok(agg.reasoning) : null),
+      tipRow("累出", agg.output > 0 ? fmtTok(agg.output) : null),
+    );
+    cols.appendChild(mkCol("会话累计", rightRows));
+    tipEl.appendChild(cols);
+    document.body.appendChild(tipEl);
+    tipEl.__pill = pill;
+    // 定位:胶囊上方居中;上方放不下落到下方;左右收敛进视口
+    const pr = pill.getBoundingClientRect();
+    const tr = tipEl.getBoundingClientRect();
+    const left = Math.max(4, Math.min(pr.left + pr.width / 2 - tr.width / 2, window.innerWidth - tr.width - 4));
+    let top = pr.top - tr.height - 8;
+    if (top < 4) top = pr.bottom + 8;
+    tipEl.style.left = left + "px";
+    tipEl.style.top = top + "px";
+  }
+
   // ---------- 主题兜底 ----------
   // 颜色优先用应用自己的 CSS 变量（--color-foreground 等），一旦某个版本改了变量名，
   // 就退到我们自己的变量上；而我们的变量按「应用主题类（.dark）→ 系统偏好」两级判定，
@@ -171,11 +350,13 @@
         "@media (prefers-color-scheme: dark){",
         ":root:not(.light):not([data-theme='light']) [data-ztps-bar]",
         "{--ztps-fg:#e8e8e8;--ztps-dim:#9a9a9a;--ztps-accent:#e0983a}}",
-        "[data-ztps-menu]{--ztps-bg:#ffffff;--ztps-fg:#1b1f24}",
-        ".dark [data-ztps-menu],html.dark [data-ztps-menu],body.dark [data-ztps-menu]",
+        "[data-ztps-menu],[data-ztps-tip]{--ztps-bg:#ffffff;--ztps-fg:#1b1f24}",
+        ".dark [data-ztps-menu],html.dark [data-ztps-menu],body.dark [data-ztps-menu],",
+        ".dark [data-ztps-tip],html.dark [data-ztps-tip],body.dark [data-ztps-tip]",
         "{--ztps-bg:#1e1e1e;--ztps-fg:#e8e8e8}",
         "@media (prefers-color-scheme: dark){",
-        ":root:not(.light):not([data-theme='light']) [data-ztps-menu]",
+        ":root:not(.light):not([data-theme='light']) [data-ztps-menu],",
+        ":root:not(.light):not([data-theme='light']) [data-ztps-tip]",
         "{--ztps-bg:#1e1e1e;--ztps-fg:#e8e8e8}}",
         "/* 模型弹窗扁平列表宽度自适应保障 */",
         "[data-radix-popper-content-wrapper] [role='menu'].w-48,",
@@ -199,6 +380,7 @@
       firstChunkAt: null, rowFirstAt: null, lastUsageAt: null,
       outputTokens: 0, inputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: 0, totalTokens: 0,
       textTok: 0, win: [], modelId: null, streaming: false,
+      _counted: null,   // 会话累计粘性峰值(每轮已计入的最大值),轮 DOM 抖动时不减值
     });
     return turns.get(id);
   };
@@ -209,6 +391,7 @@
     t.firstChunkAt = null; t.rowFirstAt = null; t.lastUsageAt = null;
     t.outputTokens = 0; t.inputTokens = 0; t.cacheReadTokens = 0; t.cacheWriteTokens = 0; t.reasoningTokens = 0; t.totalTokens = 0;
     t.textTok = 0; t.win = []; t.lastTps = null; t.streaming = true;
+    t._counted = null;   // 重跑轮次,累计峰值一并重置,防旧值残留
   }
 
   // token 粗估：CJK 字符 1 字 ≈ 1 token，其余 4 字符 ≈ 1 token
@@ -344,7 +527,12 @@
   }
 
   // ---------- 格式化 ----------
-  // fmtLat 已随「首 token」段移除（该指标不再展示）
+  // 时长:≥90s 转分钟,其余按 <10s 一位小数 / ≥10s 取整
+  const fmtLat = (ms) => {
+    const s = Math.max(0, (ms || 0) / 1000);
+    if (s >= 90) return String(+(s / 60).toFixed(1)) + "m";
+    return s < 10 ? String(+s.toFixed(1)) + "s" : String(Math.round(s)) + "s";
+  };
   const fmtTps = (v) => (v >= 10 ? String(Math.round(v)) : String(+Number(v || 0).toFixed(1)));
   const fmtTok = (v) => {
     if (v < 1e3) return String(v);
@@ -398,9 +586,24 @@
       if (tps == null && t.lastTps != null) tps = t.lastTps;
     }
     if (tps != null) t.lastTps = tps;
+    // 本轮耗时:结束后优先官方 modelDurationMs(纯模型),次选 activeMs,再兜底 wall 时长;
+    // 0 视为无效(?? 不跳 0,曾导致结束后恒显 0s);流式中用墙钟(含排队)
+    let dur = null;
+    if (!t.streaming) {
+      const md = t.modelDurationMs, am = t.activeMs;
+      if (md != null && md > 0) dur = md;
+      else if (am != null && am > 0) dur = am;
+      else if (t.endedAt != null && t.startedAt != null && t.endedAt > t.startedAt) {
+        dur = t.endedAt - t.startedAt;
+      }
+    } else if (t.startedAt != null) {
+      dur = Date.now() - t.startedAt;
+    }
     return {
       stamp: fmtStamp(t.endedAt || t.startedAt), ttft, tps, out, reasoning,
       streaming: t.streaming,
+      dur,
+      in: t.inputTokens || 0,
     };
   }
 
@@ -531,7 +734,7 @@
   let diag = null;
   try {
     diag = window.__ztpsDiag = window.__ztpsDiag || {};
-    diag.scriptVersion = "3.14-pos";
+    diag.scriptVersion = "3.29-sepfix";
     diag.loadedAt = new Date().toISOString();
   } catch (err) { /* ignore */ }
 
@@ -561,6 +764,7 @@
           alignItems: "center",
           marginTop: "6px", padding: "0",
           alignSelf: "stretch",          // 与 composer 卡片同宽
+          maxWidth: "100%",              // 宽度有界,保证胶囊 maxWidth 约束有基准
           pointerEvents: "auto",
         });
       }
@@ -603,7 +807,7 @@
     const pill = host.firstChild;
     if (pill) {
       pill.style.pointerEvents = "auto";
-      pill.title = "ZCode TPS · 右键切换位置";
+      // 不设原生 title:hover 有明细浮层,原生 tooltip 会与其叠弹
     }
     return true;
   }
@@ -611,6 +815,36 @@
   // 挂载失败宽限计数：流式中 React 重渲染 composer 会让 findComposerCard 瞬时失败，
   // 立即 remove 会造成状态栏整条消失再现（剧烈闪烁）；连续 3 次失败（约 1.5s 巡检窗口）才摘挂。
   let attachFails = 0;
+
+  // 各段"有数据"状态（renderBar 每帧更新）——菜单用它标注「暂无数据」，
+  // 避免开关项因数据门槛（如思考/累思需产生思考 token）而看起来像失灵。
+  let segAvail = {};
+  let lastTip = null;   // hover 明细浮层数据源（renderBar 数据态更新为 { s, agg }）
+  // 溢出降级持久档位:0=全量,按 DROP_SEQ 逐级删段;只降不升(升档立即生效,不自动恢复)。
+  // 关键:rAF 事后删段会与每帧全量重建形成"删-建循环"(胶囊宽度反复横跳 → 左右跳动闪),
+  // 故档位在重建时直接生效,超宽时只推进档位。
+  let dropLevel = 0;
+  // 降级序列(用户指定优先级):输入/命中文字(保命中率) → 首 token → tok/s → 总用。
+  // 末档语义:总用最后才消失;p:5 特殊分支只删「输入/命中」文字保留「命中率 xx%」
+  const DROP_SEQ = [5, 1, 2, 3];
+  let lastDomSess;
+
+  // 分隔符动态插入:按实际存活段的相邻关系(组号)计算 ·/│,首尾段不带分隔符。
+  // 每次重建(含降级裁段)后调用,保证删段后无悬空点、无错组样式
+  function insertSeparators(pill, segs) {
+    const live = segs.filter((g) => g.box && g.box.isConnected);
+    let prevG = null;
+    for (const g of live) {
+      if (prevG != null) {
+        const sep = document.createElement("span");
+        const cross = prevG !== g.g;
+        sep.textContent = cross ? "│" : "·";
+        sep.style.opacity = cross ? "0.45" : "0.55";
+        pill.insertBefore(sep, g.box);
+      }
+      prevG = g.g;
+    }
+  }
 
   function renderBar() {
     try {
@@ -640,23 +874,36 @@
         }
       }
       lastVisible = visible;
-      // 会话累计:轮数 / 累计输入 / 累计缓存命中 / 累计思考 / 累计输出(仅当前可见会话的轮次)
+      // 会话累计:粘性峰值合并 —— 每轮记录已计入峰值 _counted,Σ 全部当前会话轮次的峰值。
+      // 轮 DOM 短暂卸载/抖动时累计不减值(修「输入/命中率来回闪」);有 sessionId 的轮持久
+      // 计入(切换会话再切回、滚动时也保持全量累计);无归属轮沿用可见性过滤,防侧边栏污染。
       const agg = { rounds: 0, input: 0, cache: 0, cacheWrite: 0, reasoning: 0, output: 0 };
       let latest = null;
       for (const t of turns.values()) {
-        if (!visible.has(t.msgId)) continue;
-        // 轮次归属会话与当前显示会话不符时排除(会话切换的 DOM 中间态残留兜底)
         if (t.sessionId && domSess && t.sessionId !== domSess) continue;
-        if (t.startedAt != null || hasActivity(t)) agg.rounds++;
-        agg.input += t.inputTokens || 0;
-        agg.cache += t.cacheReadTokens || 0;
-        agg.cacheWrite += t.cacheWriteTokens || 0;
-        agg.reasoning += t.reasoningTokens || 0;
-        // 流式中 usage 未到的轮以内容估算兜底,精确值到达后自然覆盖
-        agg.output += Math.max(t.outputTokens || 0, t.streaming ? (t.textTok || 0) : 0);
-        if (!latest || (t.startedAt ?? 0) > (latest.startedAt ?? 0)) latest = t;
+        const vis = visible.has(t.msgId);
+        // 本轮指标仍只从当前 DOM 可见轮里挑(需与界面轮次对应)
+        if (vis && (!latest || (t.startedAt ?? 0) > (latest.startedAt ?? 0))) latest = t;
+        if (!t.sessionId && !vis) continue;
+        const c = t._counted || (t._counted = { rounds: false, input: 0, cache: 0, cacheWrite: 0, reasoning: 0, output: 0 });
+        if (t.startedAt != null || hasActivity(t)) c.rounds = true;
+        c.input = Math.max(c.input, t.inputTokens || 0);
+        c.cache = Math.max(c.cache, t.cacheReadTokens || 0);
+        c.cacheWrite = Math.max(c.cacheWrite, t.cacheWriteTokens || 0);
+        c.reasoning = Math.max(c.reasoning, t.reasoningTokens || 0);
+        // 流式中 usage 未到的轮以内容估算兜底,精确值到达后自然覆盖(只增不减)
+        c.output = Math.max(c.output, Math.max(t.outputTokens || 0, t.streaming ? (t.textTok || 0) : 0));
+        agg.rounds += c.rounds ? 1 : 0;
+        agg.input += c.input;
+        agg.cache += c.cache;
+        agg.cacheWrite += c.cacheWrite;
+        agg.reasoning += c.reasoning;
+        agg.output += c.output;
       }
       let host = document.querySelector("[" + MARK + "-bar]");
+      // 模式/会话切换时降级档位重置,重新适配新宽度
+      if (host && host.getAttribute("data-ztps-mode") !== mode) dropLevel = 0;
+      if (lastDomSess !== domSess) { lastDomSess = domSess; dropLevel = 0; }
       if (diag) {
         diag.domSessionId = domSess;
         diag.visibleTurns = visible.size;
@@ -677,6 +924,10 @@
       // 状态栏常驻:空态显示仅绿点的胶囊(空闲静态),不拿当前时间冒充轮次时间
       const hasData = !!latest && (hasActivity(latest) || latest.endedAt != null || latest.startedAt != null);
       if (diag) diag.hiddenReason = hasData ? null : "空态(无轮次数据)";
+      // 各段数据可用性:空态全 false,数据态在 statsOf 后按实际值覆盖
+      segAvail = { ttft: false, tps: false, dur: false, out: false, in: false,
+                   rounds: false, total: false, input: false, aggReasoning: false, aggOutput: false };
+      lastTip = null;
       if (!host) {
         host = document.createElement("div");
         host.setAttribute("data-ztps-bar", "1");
@@ -684,7 +935,7 @@
         const pill = document.createElement("div");
         Object.assign(pill.style, {
           display: "inline-flex", alignItems: "center", gap: "6px",
-          minWidth: "0",
+          minWidth: "0", maxWidth: "100%",
           fontSize: "13px", height: "22px", userSelect: "none",
           fontVariantNumeric: "tabular-nums",
           whiteSpace: "nowrap", overflow: "hidden",
@@ -693,6 +944,11 @@
           padding: "0 10px",
         });
         pill.addEventListener("contextmenu", (e) => e.preventDefault());
+        pill.addEventListener("mouseenter", () => {
+          clearTimeout(tipTimer);
+          tipTimer = setTimeout(() => showTip(pill), 250);   // 略停顿再弹,避免扫过即闪
+        });
+        pill.addEventListener("mouseleave", hideTip);
         host.appendChild(pill);
       }
       // 挂载点失效(找不到工具栏行/会话滚动容器,新建任务空态、设置页等)→ 移除,杜绝旧内容残留
@@ -722,9 +978,21 @@
         return;
       }
       const s = statsOf(latest);
+      // 显示项开关状态参与内容签名：切换开关后 key 必变，立即触发重建
+      const show = getShow();
+      const showOn = (id) => { const it = SHOW_MAP[id]; const v = show[id]; return v != null ? v : (it ? it.def : true); };
+      const showKey = SHOW_ITEMS.map((it) => (showOn(it.id) ? 1 : 0)).join("");
+      lastTip = { s, agg };   // hover 明细浮层数据源
+      if (tipEl) { const p = tipEl.__pill; tipEl.remove(); tipEl = null; showTip(p); }   // 浮层开着时实时刷新
+      segAvail = {
+        ttft: s.ttft != null && s.ttft >= 0, tps: s.tps != null,
+        dur: s.dur != null, out: s.out > 0, in: s.in > 0,
+        rounds: agg.rounds > 0, total: (agg.input || 0) + (agg.output || 0) > 0,
+        input: agg.input > 0, aggReasoning: agg.reasoning > 0, aggOutput: agg.output > 0,
+      };
       // 内容签名:未变化时完全跳过 DOM 写入与排版回流，达到零开销
-      const key = [s.stamp, s.tps, s.out, s.reasoning, s.streaming,
-                   agg.rounds, agg.input, agg.cache, agg.cacheWrite, agg.reasoning, agg.output].join("|");
+      const key = [s.stamp, s.tps, s.out, s.streaming, s.dur, s.in,
+                   agg.rounds, agg.input, agg.cache, agg.cacheWrite, agg.reasoning, agg.output, showKey].join("|");
       let segs = pill._zsegs;
       if (pill._zkey !== key) {
         pill._zkey = key;
@@ -751,46 +1019,81 @@
         // 段布局:本轮即时指标(g0:tok/s/思考)+ 会话累计(g1:轮/总用/输入/命中+命中率/累思/累出)。
         // 组间用竖线分隔,组内用 · ;不显示时间(用户不需要)
         segs = [];
-        if (s.tps != null) segs.push({ p: 2, g: 0, nodes: [span(fmtTps(s.tps) + " tok/s", "ACCENT")] });
-        if (s.reasoning > 0) segs.push({ p: 2.5, g: 0, nodes: [span("思考 "), span(fmtTok(s.reasoning), "ACCENT")] });
-        if (agg.rounds > 0) segs.push({ p: 4, g: 1, nodes: [span("第 " + agg.rounds + " 轮")] });
+        if (s.ttft != null && s.ttft >= 0 && showOn("ttft")) segs.push({ p: 1, g: 0, nodes: [span("首 token\u00A0"), span(fmtLat(s.ttft), "VALUE")] });
+        if (s.tps != null && showOn("tps")) segs.push({ p: 2, g: 0, nodes: [span(fmtTps(s.tps) + " tok/s", "ACCENT")] });
+        if (s.dur != null && showOn("dur")) segs.push({ p: 2.4, g: 0, nodes: [span("耗时\u00A0"), span(fmtLat(s.dur), "VALUE")] });
+        if (s.in > 0 && showOn("in")) segs.push({ p: 2.3, g: 0, nodes: [span("入\u00A0"), span(fmtTok(s.in), "VALUE")] });
+        if (s.out > 0 && showOn("out")) segs.push({ p: 2.2, g: 0, nodes: [span("出\u00A0"), span(fmtTok(s.out), "VALUE")] });
+        if (agg.rounds > 0 && showOn("rounds")) segs.push({ p: 4, g: 1, nodes: [span("第 " + agg.rounds + " 轮")] });
         const totalTok = (agg.input || 0) + (agg.output || 0);
-        if (totalTok > 0) segs.push({ p: 3, g: 1, nodes: [span("总用 "), span(fmtTok(totalTok), "VALUE")] });
-        if (agg.input > 0) {
-          const nodes = [span("输入 "), span(fmtTok(agg.input), "VALUE")];
+        if (totalTok > 0 && showOn("total")) segs.push({ p: 3, g: 1, nodes: [span("总用\u00A0"), span(fmtTok(totalTok), "VALUE")] });
+        if (agg.input > 0 && showOn("input")) {
+          // 段内三单元:输入 / 命中 / 命中率。_zdrop 标记「可牺牲」节点——
+          // 空间不够的末档降级只删输入/命中文字,保留「命中率 xx%」到最后
+          const nodes = [];
+          const inS = span("输入\u00A0"), inV = span(fmtTok(agg.input), "VALUE");
+          inS._zdrop = inV._zdrop = 1;
+          nodes.push(inS, inV);
           if (agg.cache > 0) {
-            nodes.push(span("命中 " + fmtTok(agg.cache), "VALUE"));
+            const hS = span("\u00A0命中\u00A0"), hV = span(fmtTok(agg.cache), "VALUE");
+            hS._zdrop = hV._zdrop = 1;
+            nodes.push(hS, hV);
             const pct = agg.input > 0 ? (agg.cache / agg.input) * 100 : 0;
-            if (pct > 0) nodes.push(span(" 平均命中 " + fmtPct(pct) + "%", "ACCENT"));
+            if (pct > 0) nodes.push(span("\u00A0命中率\u00A0"), span(fmtPct(pct) + "%", "ACCENT"));
           }
           segs.push({ p: 5, g: 1, nodes });
         }
-        if (agg.reasoning > 0 && !(s.reasoning > 0)) {
-          segs.push({ p: 5.5, g: 1, nodes: [span("累思 "), span(fmtTok(agg.reasoning), "VALUE")] });
+        if (agg.reasoning > 0 && showOn("aggReasoning")) {
+          segs.push({ p: 5.5, g: 1, nodes: [span("累思\u00A0"), span(fmtTok(agg.reasoning), "VALUE")] });
         }
-        if (agg.output > 0) segs.push({ p: 6, g: 1, nodes: [span("累出 "), span(fmtTok(agg.output), "VALUE")] });
-        segs.forEach((g, i) => {
-          if (i > 0) {
-            const cross = segs[i - 1].g !== g.g;   // 跨组:竖线分隔,更醒目
-            const sep = span(cross ? "│" : "·");
-            sep.style.opacity = cross ? "0.45" : "0.55";
-            g.nodes.unshift(sep);   // 分隔符跟段一起,降级时同生共死
-          }
+        if (agg.output > 0 && showOn("aggOutput")) segs.push({ p: 6, g: 1, nodes: [span("累出\u00A0"), span(fmtTok(agg.output), "VALUE")] });
+        // 分隔符不再预绑进段(段被降级删掉后会留下悬空/错组的点)——
+        // 改为渲染后按实际存活段动态插入,见 insertSeparators
+        // 每段包一层不拆分容器：折行只发生在段与段之间，段内「标签+数值」永不被拆到两行
+        segs.forEach((g) => {
+          const box = document.createElement("span");
+          box.style.display = "inline-flex";
+          box.style.alignItems = "center";
+          box.style.whiteSpace = "nowrap";
+          g.nodes.forEach((n) => box.appendChild(n));
+          g.box = box;
+          frag.appendChild(box);
         });
-        segs.forEach((g) => g.nodes.forEach((n) => frag.appendChild(n)));
         pill.replaceChildren(frag);   // 单次原子替换，整段内容仅一次回流，无空帧
         pill._zsegs = segs;
+        // 持久降级档位:重建时直接按档裁段(rAF 事后删会与下帧全量重建形成删-建循环)
+        for (let i = 0; i < dropLevel && i < DROP_SEQ.length; i++) {
+          const g = segs.find((x) => x.p === DROP_SEQ[i]);
+          if (!g) continue;
+          if (DROP_SEQ[i] === 5) {
+            // 末档:输入/命中段保命中率——只删「输入/命中」文字;无命中率部分则整段删
+            if (g.nodes.some((n) => /命中率/.test(n.textContent || ""))) {
+              g.nodes.filter((n) => n._zdrop).forEach((n) => n.remove());
+            } else if (g.box) {
+              g.box.remove();
+            } else {
+              g.nodes.forEach((n) => n.remove());
+            }
+          } else if (g.box) {
+            g.box.remove();
+          } else {
+            g.nodes.forEach((n) => n.remove());
+          }
+        }
+        // 分隔符按降级裁段后的实际存活段重插——两头不悬空、组样式随实际相邻关系
+        insertSeparators(pill, segs);
 
-        // 仅在文本内容有变动时，才在 rAF 中执行溢出降级检查，杜绝无意义的 scrollWidth 强制回流
+        // 仅在文本内容有变动时，才在 rAF 中执行溢出检查，杜绝无意义的 scrollWidth 强制回流。
+        // 超宽且还有可降级段 → 推进档位并立即重建（档位持久,最多 3 档收敛,无删-建循环）；
+        // 已到底仍溢出的段靠容器裁剪；全量明细看 hover 浮层。
         try {
           requestAnimationFrame(() => {
             try {
-              for (const drop of [3, 1, 2]) {   // p:1 段已随「首 token」移除，查找落空时自动跳过
-                if (pill.scrollWidth <= pill.clientWidth + 1) break;
-                const g = segs.find((x) => x.p === drop);
-                if (!g) continue;
-                g.nodes.forEach((n) => n.remove());
-              }
+              if (pill.scrollWidth <= pill.clientWidth + 1) return;
+              if (dropLevel >= DROP_SEQ.length) return;
+              dropLevel++;
+              pill._zkey = null;   // 强制下一帧按新档位重建
+              renderBar();
             } catch (err) { /* 静默 */ }
           });
         } catch (err) { /* 静默 */ }
