@@ -31,9 +31,9 @@
  * 显示项配置：同一右键菜单按「本轮 / 会话累计」分组逐项开关（首 token / tok/s /
  *   耗时 / 输入 / 本轮输出 / 轮数 / 总用 / 输入命中 / 累思 / 累出），localStorage 记忆（键 ztps-show）；
  * 宽度策略：胶囊恒为单行，溢出按持久档位逐级降级（输入/命中文字→首 token→tok/s→总用，
- *   输入/命中段只留「命中率 xx%」，只降不升，模式/会话切换时重置）——rAF 事后删段会与每帧
- *   全量重建形成删-建循环（左右跳动闪烁），故档位在重建时直接生效；分隔符按存活段动态重插。
- *   全量明细看 hover 浮层。
+ *   输入/命中段只留「命中率 xx%」，只降不升）——rAF 事后删段会与每帧全量重建形成删-建
+ *   循环（左右跳动闪烁），故档位在重建时直接生效；窗口 resize/模式/会话切换时重置重适配，
+ *   分隔符按存活段动态重插；全量明细看 hover 浮层。
  * 回滚：脚本/补丁异常时用 scripts/restore_clean.py --latest 秒级还原，无需重装。
  */
 (() => {
@@ -734,7 +734,7 @@
   let diag = null;
   try {
     diag = window.__ztpsDiag = window.__ztpsDiag || {};
-    diag.scriptVersion = "3.29-sepfix";
+    diag.scriptVersion = "3.30-resize";
     diag.loadedAt = new Date().toISOString();
   } catch (err) { /* ignore */ }
 
@@ -1139,6 +1139,19 @@
   function start() {
     ensureStyle();
     removeLegacyFooters();
+    // 窗口尺寸变化:重置降级档位从全量重新适配。降级检查只挂在内容变化的重建分支上——
+    // 窗口拉窄时内容没变(key 不变)不会降级,拉宽时只降不升的档位也不会恢复,故由 resize 驱动。
+    // 重置后 rAF 逐档收敛(每档一帧,3-4 档 <100ms),视觉上是快速收窄而非跳动。
+    let resizeTimer = 0;
+    window.addEventListener("resize", () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        dropLevel = 0;
+        const pillEl = document.querySelector("[" + MARK + "-bar] > div");
+        if (pillEl) pillEl._zkey = null;   // 强制重建,触发逐档收敛
+        renderBar();
+      }, 150);
+    }, { passive: true });
     // 彻底移除 document.body 的 MutationObserver，杜绝长会话挂载时的底层 C++ 监听负荷。
     // 流式生成期间 100% 由 MessagePort 消息帧事件驱动实时刷新（0 延迟）；
     // 会话常驻状态栏通过 500ms 轻量巡检维护（挂载状态下瞬时短路，零开销）。
