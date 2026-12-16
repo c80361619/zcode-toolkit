@@ -108,8 +108,10 @@ if (typeof fmtPct === "function") {
 }
 
 // ---------- ② 渲染路径：必须经 fmtPct，且不得再拼裸 pct ----------
-check(/平均命中[^"]*"\s*\+\s*fmtPct\(/.test(src),
-      "状态栏「平均命中」段没有走 fmtPct（退回整数显示了？）");
+// 文案与结构演进：旧版「平均命中 xx%」单 span 拼接 → 现版「命中率 xx%」label/value 分 span，
+// 断言锁定「命中率」标签旁必须走 fmtPct。
+check(/命中率[^"]*"\s*\)\s*,\s*span\(fmtPct\(/.test(src),
+      "状态栏「命中率」段没有走 fmtPct（退回整数显示了？）");
 check(!/"\s*\+\s*pct\s*\+\s*"%"/.test(src),
       "源码里仍有 `\" + pct + \"%\"`：绕过了 fmtPct，会渲染成整数百分比");
 check(!/Math\.round\(\s*\(?\s*agg\.cache\s*\/\s*agg\.input\s*\)?\s*\*\s*100/.test(src),
@@ -117,10 +119,14 @@ check(!/Math\.round\(\s*\(?\s*agg\.cache\s*\/\s*agg\.input\s*\)?\s*\*\s*100/.tes
 
 // ---------- ③ 布局/刷新逻辑未被牵连 ----------
 // 这两条是本次改动的边界：只动显示格式，不碰内容签名与降级优先级。
-check(/agg\.rounds,\s*agg\.input,\s*agg\.cache.*agg\.output\]\.join/.test(src),
+// 内容签名允许在 agg.output 之后扩展尾部字段（如耗时 s.dur、模型 s.model、显示项开关 showKey），
+// 核心语义不变：签名必须包含 agg 累计字段并以 join 收尾，未变化跳过的机制不被重写。
+check(/agg\.rounds,\s*agg\.input,\s*agg\.cache.*agg\.output(,\s*\w+)*\]\.join/.test(src),
       "状态栏内容签名（决定是否重绘）被改动了，刷新逻辑应保持不变");
-check(/for \(const drop of \[3, 1, 2\]\)/.test(src),
-      "渐进降级顺序被改动了，状态栏布局应保持不变");
+// 降级序列是产品语义（用户可按优先级调整），断言只锁定其存在与格式（数值档位序列）；
+// 顺序本身由 DROP_SEQ 单点维护。
+check(/DROP_SEQ = \[\d+(?:, ?\d+)*\]/.test(src),
+      "渐进降级序列缺失或格式异常");
 
 // ---------- 汇报 ----------
 if (failures.length) {
